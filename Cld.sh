@@ -1,14 +1,11 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# Tek kurulum: Ubuntu + Free Claude Code + terminal asistani. Termux'ta calistir.
+# Sunucusuz mod. Ubuntu gerekmez, Termux'ta calisir.
 set -euo pipefail
 
-pkg update -y
-pkg install -y proot-distro
-proot-distro login ubuntu -- true 2>/dev/null || proot-distro install ubuntu
+pkg install -y python
+mkdir -p "$HOME/direkt" "$HOME/proje"
 
-proot-distro login ubuntu -- bash -c 'mkdir -p /root/proje'
-
-proot-distro login ubuntu -- bash -c 'cat > /root/ai.py' <<'AI_SON'
+cat > "$HOME/direkt/ai.py" <<'AI_SON'
 #!/usr/bin/env python3
 """FCC'ye baglanan kucuk terminal asistani."""
 import json, os, shutil, subprocess, sys, time, urllib.error, urllib.request
@@ -143,7 +140,7 @@ if __name__ == "__main__":
         print()
 AI_SON
 
-proot-distro login ubuntu -- bash -c 'cat > /root/ekip.py' <<'EKIP_SON'
+cat > "$HOME/direkt/ekip.py" <<'EKIP_SON'
 #!/usr/bin/env python3
 """Ajan ekibi: her modele ayri gorev. FCC uzerinden calisir."""
 import json, sys, urllib.request
@@ -233,7 +230,7 @@ if __name__ == "__main__":
         sys.exit(f"HATA: {e} {detail}")
 EKIP_SON
 
-proot-distro login ubuntu -- bash -c 'cat > /root/arayuz.py' <<'UI_SON'
+cat > "$HOME/direkt/arayuz.py" <<'UI_SON'
 #!/usr/bin/env python3
 """Claude Code tarzi terminal arayuzu."""
 import itertools, shutil, sys, threading, urllib.error
@@ -346,59 +343,116 @@ if __name__ == "__main__":
     main()
 UI_SON
 
-proot-distro login ubuntu -- bash -c 'cat > /root/kur-ic.sh' <<'IC_SON'
-#!/usr/bin/env bash
-# Termux icindeki Ubuntu'da calistirilir.
-set -euo pipefail
+cat > "$HOME/direkt/dogrudan.py" <<'DIR_SON'
+#!/usr/bin/env python3
+"""Sunucusuz mod: API'lere dogrudan baglanir."""
+import getpass, json, os, sys, urllib.request
+from pathlib import Path
+import ai, ekip
 
-export PATH="$HOME/.local/bin:$PATH"
-export UV_LINK_MODE=copy
+CFG = Path.home() / "saglayicilar.json"
+ekip.CFG = Path.home() / "ekip-direkt.json"
 
-apt-get update
-apt-get install -y python3 curl git ca-certificates
+def load():
+    return json.loads(CFG.read_text()) if CFG.exists() else {}
 
-command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
+def add():
+    name = input("Kisa ad (ornek: openrouter): ").strip().replace("/", "-")
+    base = input("Base adresi (ornek: https://openrouter.ai/api/v1): ").strip().rstrip("/")
+    kind = "anthropic" if input("API turu: 1=OpenAI uyumlu 2=Anthropic [1]: ").strip() == "2" else "openai"
+    key = getpass.getpass("API anahtari (gorunmez): ").strip()
+    model = input("Varsayilan model adi: ").strip()
+    if not all((name, base, key, model)) or not base.startswith("https://"):
+        sys.exit("Eksik bilgi var veya adres https:// ile baslamiyor.")
+    data = load()
+    data[name] = {"base": base, "key": key, "kind": kind, "model": model}
+    CFG.touch(mode=0o600)
+    CFG.chmod(0o600)
+    CFG.write_text(json.dumps(data, indent=2))
+    print("Kaydedildi:", name)
 
-uv tool install --force --python 3.14.10 \
-  "git+https://github.com/Alishahryar1/free-claude-code.git"
+def request(p, path, body=None):
+    base = p["base"]
+    if p["kind"] == "anthropic":
+        if not base.endswith("/v1"):
+            base += "/v1"
+        head = {"x-api-key": p["key"], "anthropic-version": "2023-06-01"}
+    else:
+        head = {"Authorization": "Bearer " + p["key"]}
+    head.update({"Content-Type": "application/json", "User-Agent": "ajan-terminal/1.0"})
+    data = json.dumps(body).encode() if body else None
+    with urllib.request.urlopen(urllib.request.Request(base + path, data, head), timeout=300) as r:
+        return json.load(r)
 
-if [ ! -f "$HOME/.fcc/.env" ]; then
-read -rsp "OpenRouter API anahtarini yapistir, Enter'a bas: " KEY
-echo
-[ -n "$KEY" ] || { echo "Anahtar bos. Tekrar calistir."; exit 1; }
+def to_openai(system, messages):
+    out = [{"role": "system", "content": system}]
+    for m in messages:
+        c = m["content"]
+        if isinstance(c, str):
+            out.append(m)
+        elif m["role"] == "assistant":
+            msg = {"role": "assistant",
+                   "content": "".join(b["text"] for b in c if b["type"] == "text")}
+            calls = [{"id": b["id"], "type": "function", "function": {
+                "name": b["name"], "arguments": json.dumps(b["input"])}}
+                for b in c if b["type"] == "tool_use"]
+            if calls:
+                msg["tool_calls"] = calls
+            out.append(msg)
+        else:
+            out += [{"role": "tool", "tool_call_id": b["tool_use_id"],
+                     "content": b["content"]} for b in c]
+    return out
 
-mkdir -p "$HOME/.fcc"
-[ -f "$HOME/.fcc/.env" ] && cp "$HOME/.fcc/.env" "$HOME/.fcc/.env.yedek"
-( umask 077
-  cat > "$HOME/.fcc/.env" <<CFG
-OPENROUTER_API_KEY=$KEY
-MODEL=open_router/openrouter/free
-FCC_OPEN_BROWSER=false
-CFG
-)
-fi
-chmod 600 "$HOME/.fcc/.env"
+def call(messages, model=None, tools=None, system=None):
+    data = load()
+    name, _, real = (model or "").partition("/")
+    if name not in data:
+        name = next(iter(data))
+        real = data[name]["model"]
+    p = data[name]
+    tools = tools or ai.TOOLS
+    system = system or f"You are a coding assistant in {ai.ROOT}. Reply in simple Turkish."
+    if p["kind"] == "anthropic":
+        return request(p, "/messages", {"model": real, "max_tokens": 4096,
+                       "system": system, "tools": tools, "messages": messages})
+    funcs = [{"type": "function", "function": {"name": t["name"],
+              "description": t["description"], "parameters": t["input_schema"]}} for t in tools]
+    r = request(p, "/chat/completions", {"model": real, "tools": funcs,
+                "messages": to_openai(system, messages)})
+    msg = r["choices"][0]["message"]
+    content = [{"type": "text", "text": msg["content"]}] if msg.get("content") else []
+    for c in msg.get("tool_calls") or []:
+        content.append({"type": "tool_use", "id": c["id"], "name": c["function"]["name"],
+                        "input": json.loads(c["function"]["arguments"] or "{}")})
+    return {"content": content}
 
-command -v claude >/dev/null || curl -fsSL https://claude.ai/install.sh | bash || echo "UYARI: Claude Code kurulamadi. 'ai' yine calisir."
-IC_SON
+def models():
+    found = []
+    for name, p in load().items():
+        found.append(f"{name}/{p['model']}")
+        try:
+            found += [f"{name}/{m['id']}" for m in request(p, "/models")["data"]
+                      if m["id"] != p["model"]]
+        except (OSError, ValueError, KeyError):
+            print(f"{name}: model listesi alinamadi, varsayilan kullanilacak.")
+    return found
 
-proot-distro login ubuntu -- bash -c 'cat > /root/baslat.sh' <<'BASLAT_SON'
-export PATH="$HOME/.local/bin:$PATH"
-mkdir -p /root/proje && cd /root/proje
-run() { PYTHONPATH=/root python3 "$@"; }
-case "${1:-}" in
-  claude) run -c 'import ai; ai.start_server()' && fcc-claude ;;
-  panel) run -c 'import ai; ai.start_server(); input("Panel: http://127.0.0.1:8082/admin  (kapatmak icin Enter) ")' ;;
-  *) run /root/arayuz.py ;;
-esac
-BASLAT_SON
+ai.call, ai.start_server, ekip.models = call, lambda: None, models
 
-proot-distro login ubuntu -- bash /root/kur-ic.sh
+if __name__ == "__main__":
+    if "ekle" in sys.argv or not load():
+        add()
+    if "ekle" not in sys.argv:
+        import arayuz
+        arayuz.main()
+DIR_SON
 
-cat > "$PREFIX/bin/ai" <<'CMD_SON'
+cat > "$PREFIX/bin/aid" <<'CMD_SON'
 #!/data/data/com.termux/files/usr/bin/bash
-exec proot-distro login ubuntu -- bash /root/baslat.sh "$@"
+mkdir -p "$HOME/proje" && cd "$HOME/proje"
+exec python "$HOME/direkt/dogrudan.py" "$@"
 CMD_SON
-chmod +x "$PREFIX/bin/ai"
+chmod +x "$PREFIX/bin/aid"
 
-echo "KURULUM BITTI. Simdi 'ai' yaz."
+echo "KURULUM BITTI. Simdi 'aid' yaz."
